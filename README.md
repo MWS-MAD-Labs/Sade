@@ -1,6 +1,6 @@
-# Exima
+# Sade
 
-Exima extends Accurate Online with inventory adjustment import/export, self-checkout, borrowing, POS, and organization-scoped analytics.
+Sade powers Millennia Mart and Resources: point of sale, self-checkout, resource booking and borrowing, and inventory management integrated with Accurate Online.
 
 ## Core Features
 
@@ -49,8 +49,8 @@ Exima extends Accurate Online with inventory adjustment import/export, self-chec
 ### Setup
 
 ```sh
-git clone <repository-url>
-cd Exim-Accurate
+git clone https://github.com/MWS-MAD-Labs/Sade.git
+cd Sade
 npm install
 cp .env.example .env
 ```

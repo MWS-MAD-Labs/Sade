@@ -14,7 +14,8 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  # Keep publishing to the package used by the existing Komodo stacks.
+  IMAGE_NAME: mws-mad-labs/exim-accurate
 
 jobs:
   checks:
