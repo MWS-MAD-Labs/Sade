@@ -123,6 +123,7 @@ interface PickupReservation {
   }>;
 }
 
+type ActivePreorder = Pick<PickupReservation, "id" | "reference" | "staffName" | "staffEmail" | "warehouseName">;
 type PaymentMethod = "allowance" | "cash" | "qris";
 type PaymentChoice = CashierPaymentChoice;
 type Step = "identify" | "shop" | "pay" | "done";
@@ -177,6 +178,8 @@ export default function PosCashierPage() {
   const [adjustmentNumber, setAdjustmentNumber] = useState<string | null>(null);
   const [idempotencyKey, setIdempotencyKey] = useState(createIdempotencyKey);
   const [pickupOpened, setPickupOpened] = useState(false);
+  const [activePreorders, setActivePreorders] = useState<ActivePreorder[]>([]);
+  const [showPickupScanner, setShowPickupScanner] = useState(false);
   const [pickupReservation, setPickupReservation] = useState<PickupReservation | null>(null);
 
   const [pickupAllowance, setPickupAllowance] = useState<Allowance | null>(null);
@@ -666,43 +669,64 @@ export default function PosCashierPage() {
     }
   };
 
-  const openPickup = () => {
+  const loadActivePreorders = async () => {
+    setShowPickupScanner(false);
     setPickupReservation(null);
     setPickupAllowance(null);
     setPickupPreviousDebt(null);
     setPickupError("");
-    setScannerKey((current) => current + 1);
-    setPickupOpened(true);
+    setActivePreorders([]);
+    setPickupLoading(true);
+    try {
+      const response = await fetch("/api/pos/reservations?mine=false&status=active", { cache: "no-store" });
+      if (!response.ok) throw new Error("Unable to load active preorders");
+      setActivePreorders(await response.json());
+    } catch {
+      setPickupError("Unable to load active preorders");
+    } finally {
+      setPickupLoading(false);
+    }
   };
 
-  const lookupReservation = async (payload: string) => {
-    const reservationId = parseReservationQrPayload(payload);
-    if (!reservationId) {
-      setPickupError("This code is not a staff preorder QR code.");
-      setScannerKey((current) => current + 1);
-      return;
-    }
+  const openPickup = () => {
+    setPickupOpened(true);
+    void loadActivePreorders();
+  };
+
+  const lookupReservation = async (reservationId: string) => {
     setPickupLoading(true);
     setPickupError("");
     try {
       const response = await fetch(`/api/pos/reservations/${encodeURIComponent(reservationId)}`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Reservation not found");
+      if (data.status === "active") {
+        const allowanceResponse = await fetch(`/api/pos/allowance?credentialId=${encodeURIComponent(data.credentialId)}&email=${encodeURIComponent(data.staffEmail)}`);
+        const pickupAllowance = allowanceResponse.ok ? await allowanceResponse.json() as Allowance : null;
+        setPickupPreviousDebt(pickupAllowance?.previousDebt ?? null);
+        setPickupAllowance(pickupAllowance);
+      } else {
+        setPickupError(`This preorder is ${String(data.status).replace("_", " ")}.`);
+      }
+      setShowPickupScanner(false);
       setPickupReservation(data);
-      const allowanceResponse = await fetch(`/api/pos/allowance?credentialId=${encodeURIComponent(data.credentialId)}&email=${encodeURIComponent(data.staffEmail)}`);
-      const pickupAllowance = allowanceResponse.ok ? await allowanceResponse.json() as Allowance : null;
-      setPickupPreviousDebt(pickupAllowance?.previousDebt ?? null);
-      setPickupAllowance(pickupAllowance);
-
-      if (data.status !== "active") setPickupError(`This preorder is ${String(data.status).replace("_", " ")}.`);
     } catch (error) {
       setPickupReservation(null);
       setPickupAllowance(null);
       setPickupPreviousDebt(null);
       setPickupError(error instanceof Error ? error.message : "Unable to load preorder");
-      setScannerKey((current) => current + 1);
     } finally {
       setPickupLoading(false);
+    }
+  };
+
+  const scanReservation = (payload: string) => {
+    const reservationId = parseReservationQrPayload(payload);
+    if (reservationId) {
+      void lookupReservation(reservationId);
+    } else {
+      setPickupError("This code is not a staff preorder QR code.");
+      setScannerKey((current) => current + 1);
     }
   };
 
@@ -1093,18 +1117,50 @@ export default function PosCashierPage() {
         centered
       >
         <Stack gap="md">
-          {!pickupReservation && !pickupLoading && (
+          <Group justify="space-between">
+            {pickupReservation || showPickupScanner ? (
+              <Button variant="subtle" leftSection={<IconArrowLeft size={16} />} disabled={pickupLoading} onClick={() => void loadActivePreorders()}>
+                Back to active preorders
+              </Button>
+            ) : <Title order={3} size="h4">Active preorders</Title>}
+            {!showPickupScanner && (
+              <Button variant="light" leftSection={<IconQrcode size={16} />} disabled={pickupLoading} onClick={() => {
+                setPickupError("");
+                setPickupReservation(null);
+                setPickupAllowance(null);
+                setPickupPreviousDebt(null);
+                setShowPickupScanner(true);
+              }}>
+                Scan QR code
+              </Button>
+            )}
+          </Group>
+          {pickupError && <Text role="alert" c="red" fw={600}>{pickupError}</Text>}
+          {!pickupReservation && !pickupLoading && !showPickupScanner && (
+            <>
+              {activePreorders.length === 0 && (pickupError ? (
+                <Button variant="light" onClick={() => void loadActivePreorders()}>Retry</Button>
+              ) : <Text c="dimmed">No active preorders.</Text>)}
+              {activePreorders.map((order) => (
+                <Card key={order.id} component="button" type="button" withBorder p="md" ta="left" style={{ cursor: "pointer" }} onClick={() => void lookupReservation(order.id)}>
+                  <Text component="span" display="block" fw={700}>{order.reference}</Text>
+                  <Text component="span" display="block" size="sm">{order.staffName || order.staffEmail}</Text>
+                  <Text component="span" display="block" size="xs" c="dimmed">{order.warehouseName}</Text>
+                </Card>
+              ))}
+            </>
+          )}
+          {showPickupScanner && !pickupLoading && (
             <>
               <Text size="sm" c="dimmed">Scan the QR code shown on the staff member&apos;s preorder page.</Text>
               <CameraScanner
                 key={scannerKey}
-                onScanSuccess={(value) => void lookupReservation(value)}
+                onScanSuccess={scanReservation}
                 qrbox={250}
               />
             </>
           )}
-          {pickupLoading && !pickupReservation && <Center py="xl"><Loader /></Center>}
-          {pickupError && <Text c="red" fw={600}>{pickupError}</Text>}
+          {pickupLoading && !pickupReservation && <Center py="xl"><Loader aria-label="Loading preorders" /></Center>}
           {pickupReservation && (
             <Stack>
               <Card withBorder p="md">

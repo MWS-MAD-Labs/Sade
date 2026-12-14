@@ -20,6 +20,8 @@ export async function GET(req: NextRequest) {
   const organizationId = await getOrganizationIdForUser(session.user.id);
   if (!organizationId) return NextResponse.json({ error: "Organization not found" }, { status: 403 });
   const canReadAny = !mine && hasPermission(session.user.permissions, "pos.checkout");
+  const activeOnly = params.get("status") === "active";
+  if (activeOnly && !canReadAny) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   const activeCredentials = canReadAny
     ? await prisma.accurateCredentials.findMany({
         where: {
@@ -30,6 +32,18 @@ export async function GET(req: NextRequest) {
         select: { id: true },
       })
     : [];
+  if (activeOnly) {
+    const activeReservations = await prisma.posReservation.findMany({
+      where: {
+        credentialId: { in: activeCredentials.map((credential) => credential.id) },
+        status: "active",
+        expiresAt: { gt: new Date() },
+      },
+      select: { id: true, reference: true, staffName: true, staffEmail: true, warehouseName: true },
+      orderBy: { createdAt: "desc" },
+    });
+    return NextResponse.json(activeReservations);
+  }
   const reservations = await prisma.posReservation.findMany({
     where: canReadAny
       ? { credentialId: { in: activeCredentials.map((credential) => credential.id) } }
