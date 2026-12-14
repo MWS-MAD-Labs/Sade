@@ -32,7 +32,6 @@ import {
   IconTrash,
   IconKeyboard,
   IconUser,
-  IconUserOff,
   IconWallet,
   IconPackageExport,
   IconClock,
@@ -46,13 +45,6 @@ import { CameraScanner } from "@/components/CameraScanner";
 import { parseReservationQrPayload } from "@/lib/reservation-qr";
 import { selectAllowanceDebtPeriod } from "@/lib/pos";
 import { retryDebtAllowanceRefresh, settleDebtPaymentAndRefresh } from "@/lib/pos-cashier-debt";
-import {
-  canToggleAllowanceFirst,
-  getCashierPaymentBreakdown,
-  selectExternalPaymentMethod,
-  toggleAllowanceFirst as nextAllowanceFirstChoice,
-  type CashierPaymentChoice,
-} from "@/lib/pos-cashier-payment";
 import { fetchList } from "@/lib/fetch-list";
 import { KioskSchemeToggle } from "@/components/KioskColorScheme";
 
@@ -125,11 +117,10 @@ interface PickupReservation {
 
 type ActivePreorder = Pick<PickupReservation, "id" | "reference" | "staffName" | "staffEmail" | "warehouseName">;
 type PaymentMethod = "allowance" | "cash" | "qris";
-type PaymentChoice = CashierPaymentChoice;
-type Step = "identify" | "shop" | "pay" | "done";
+type Step = "shop" | "pay" | "done";
 
-function formatMoney(value: number) {
-  return new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(value);
+function formatMoney(value: number, maximumFractionDigits = 0) {
+  return new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", minimumFractionDigits: 0, maximumFractionDigits }).format(value);
 }
 
 function parseStaffInfo(email: string) {
@@ -146,9 +137,10 @@ export default function PosCashierPage() {
   const { t, language } = useLanguage();
   const [credentials, setCredentials] = useState<Credential[]>([]);
   const [credentialId, setCredentialId] = useState<string | null>(null);
-  const [step, setStep] = useState<Step>("identify");
+  const [step, setStep] = useState<Step>("shop");
 
-  const [buyerType, setBuyerType] = useState<"staff" | "guest" | null>(null);
+  const [debtLookupOpened, setDebtLookupOpened] = useState(false);
+  const [staffLookupLoading, setStaffLookupLoading] = useState(false);
   const [staffEmail, setStaffEmail] = useState("");
   const [staffName, setStaffName] = useState("");
   const [staffSuggestions, setStaffSuggestions] = useState<StaffSuggestion[]>([]);
@@ -172,9 +164,8 @@ export default function PosCashierPage() {
   const [highlightedSuggestion, setHighlightedSuggestion] = useState(0);
   const [suggestionNavigated, setSuggestionNavigated] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [paymentMethod, setPaymentMethod] = useState<PaymentChoice | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<"cash" | "qris" | null>(null);
   const [qrisConfirmed, setQrisConfirmed] = useState(false);
-  const [debtConfirmed, setDebtConfirmed] = useState(false);
   const [adjustmentNumber, setAdjustmentNumber] = useState<string | null>(null);
   const [idempotencyKey, setIdempotencyKey] = useState(createIdempotencyKey);
   const [pickupOpened, setPickupOpened] = useState(false);
@@ -188,7 +179,6 @@ export default function PosCashierPage() {
   const [pickupError, setPickupError] = useState("");
   const [scannerKey, setScannerKey] = useState(0);
 
-  const badgeInputRef = useRef<HTMLInputElement>(null);
   const itemInputRef = useRef<HTMLInputElement>(null);
   const checkoutButtonRef = useRef<HTMLButtonElement>(null);
   const cashButtonRef = useRef<HTMLButtonElement>(null);
@@ -203,11 +193,10 @@ export default function PosCashierPage() {
   }, []);
 
   useEffect(() => {
-    if (step === "identify") badgeInputRef.current?.focus();
     if (step === "shop") itemInputRef.current?.focus();
     if (step === "pay") cashButtonRef.current?.focus();
     if (step === "done") newTransactionButtonRef.current?.focus();
-  }, [step]);
+  }, [credentialId, step]);
 
   const total = useMemo(
     () => cart.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0),
@@ -257,13 +246,14 @@ export default function PosCashierPage() {
     setStaffDebtPrompt(remainingDebt);
     setDebtPaymentAmount(remainingDebt?.outstanding ?? "");
     setDebtRefreshRequired(false);
-    if (!remainingDebt) setStep("shop");
+    if (!remainingDebt) setDebtLookupOpened(false);
     return remainingDebt;
   };
 
   const scanStaff = async (value: string) => {
     const scanned = value.trim();
-    if (!scanned || !credentialId) return;
+    if (!scanned || !credentialId || staffLookupLoading) return;
+    setStaffLookupLoading(true);
     try {
       const response = await fetch("/api/pos/staff/identify", {
         method: "POST",
@@ -278,6 +268,8 @@ export default function PosCashierPage() {
       await identifyStaff(data.email, data.name || data.email);
     } catch {
       setStaffError("Tidak dapat memeriksa badge. Coba lagi.");
+    } finally {
+      setStaffLookupLoading(false);
     }
   };
 
@@ -296,15 +288,17 @@ export default function PosCashierPage() {
     setStaffName(registeredName || matchedStaff?.name || parseStaffInfo(trimmed));
     setStaffSuggestionsOpen(false);
     setStaffSuggestions([]);
-    setBuyerType("staff");
     setAllowance(null);
     setDebtRefreshRequired(false);
+    setStaffLookupLoading(true);
     let staffAllowance: Allowance;
     try {
       staffAllowance = await fetchAllowance(trimmed);
     } catch {
       notify({ title: t.common.error, message: t.dashboard.pos.unableCheckStaffBalance, color: "red" });
       return;
+    } finally {
+      setStaffLookupLoading(false);
     }
     setAllowance(staffAllowance);
     const payableDebt = debtPromptFor(staffAllowance);
@@ -313,13 +307,13 @@ export default function PosCashierPage() {
       setDebtPaymentAmount(payableDebt.outstanding);
       return;
     }
-    setStep("shop");
+    setStaffError(language === "id" ? "Staf ini tidak memiliki utang tunjangan yang belum lunas." : "This staff member has no outstanding allowance debt.");
   };
 
   useEffect(() => {
     const query = staffEmail.trim();
     if (
-      step !== "identify" ||
+      !debtLookupOpened || staffDebtPrompt ||
       !credentialId ||
       !staffSuggestionsOpen ||
       query.length < 1
@@ -360,7 +354,7 @@ export default function PosCashierPage() {
       window.clearTimeout(timeout);
       controller.abort();
     };
-  }, [credentialId, staffEmail, staffSuggestionsOpen, staffSuggestionsRefresh, step]);
+  }, [credentialId, debtLookupOpened, staffDebtPrompt, staffEmail, staffSuggestionsOpen, staffSuggestionsRefresh]);
 
   const confirmDebtPaymentReceived = async () => {
     if (
@@ -405,7 +399,7 @@ export default function PosCashierPage() {
           ? {
               title: t.dashboard.pos.paymentReceived,
               message: t.dashboard.pos.debtPaymentRecordedRefreshRequired
-                .replace("{amount}", formatMoney(paymentAmount))
+                .replace("{amount}", formatMoney(paymentAmount, 2))
                 .replace("{staff}", staffName || staffEmail),
               color: "orange",
             }
@@ -422,13 +416,13 @@ export default function PosCashierPage() {
       setStaffDebtPrompt(remainingDebt);
       setDebtPaymentAmount(remainingDebt?.outstanding ?? "");
       setDebtRefreshRequired(false);
-      if (!remainingDebt) setStep("shop");
+      if (!remainingDebt) setDebtLookupOpened(false);
       if ((periodChanged || paymentExceedsDebt) && remainingDebt) {
         notify({
           title: periodChanged ? t.dashboard.pos.debtPeriodChanged : t.dashboard.pos.debtAmountUpdated,
           message: periodChanged
-            ? t.dashboard.pos.debtPeriodChangedOutstandingMessage.replace("{amount}", formatMoney(remainingDebt.outstanding))
-            : t.dashboard.pos.debtAmountUpdatedMessage.replace("{amount}", formatMoney(remainingDebt.outstanding)),
+            ? t.dashboard.pos.debtPeriodChangedOutstandingMessage.replace("{amount}", formatMoney(remainingDebt.outstanding, 2))
+            : t.dashboard.pos.debtAmountUpdatedMessage.replace("{amount}", formatMoney(remainingDebt.outstanding, 2)),
           color: "orange",
         });
         return;
@@ -444,7 +438,7 @@ export default function PosCashierPage() {
           : periodChanged
             ? t.dashboard.pos.debtPeriodChangedMessage
             : t.dashboard.pos.debtPaymentRecorded
-                .replace("{amount}", formatMoney(paymentAmount))
+                .replace("{amount}", formatMoney(paymentAmount, 2))
                 .replace("{staff}", staffName || staffEmail),
         color: periodChanged ? "blue" : "green",
       });
@@ -458,14 +452,6 @@ export default function PosCashierPage() {
       setConfirmingDebtPayment(false);
     }
   };
-
-  const startGuestCheckout = useCallback(() => {
-    setBuyerType("guest");
-    setStaffEmail("");
-    setStaffName("");
-    setAllowance(null);
-    setStep("shop");
-  }, []);
 
   const addProduct = useCallback((product: CatalogProduct) => {
     setItemLookup("");
@@ -569,49 +555,15 @@ export default function PosCashierPage() {
   const removeItem = (itemCode: string) =>
     setCart((current) => current.filter((line) => line.itemCode !== itemCode));
 
-  const activeAllowanceDebt = (allowance?.currentDebt.outstanding ?? 0) + (allowance?.previousDebt.outstanding ?? 0);
-  const displayedRemainingAllowance = Math.max(0, allowance?.remaining ?? 0);
-  const canPayWithAllowance = buyerType === "staff" && !!allowance && !allowance.previousDebt.blocked;
-  const canUseAllowanceFirst = canPayWithAllowance && allowance.remaining > 0;
-  const allowanceFirstControlEnabled = canToggleAllowanceFirst(paymentMethod, canUseAllowanceFirst);
-  const allowanceApplied = Math.min(total, Math.max(0, allowance?.remaining ?? 0));
-  const splitRemainder = Math.max(0, total - allowanceApplied);
-  const selectedUsesQris = paymentMethod === "qris" || paymentMethod === "allowance_first_qris";
-  const selectedIsDebt = paymentMethod === "allowance_debt";
-  const paymentReady = !!paymentMethod && (!selectedUsesQris || qrisConfirmed) && (!selectedIsDebt || debtConfirmed);
-  const paymentBreakdown = paymentMethod
-    ? getCashierPaymentBreakdown({
-        choice: paymentMethod,
-        total,
-        allowanceBalance: allowance?.remaining ?? 0,
-      })
-    : null;
-
-  const buildPaymentIntent = (choice: PaymentChoice, balance = allowance?.remaining ?? 0) => {
-    if (choice === "cash" || choice === "qris") return { strategy: "external_only" as const, method: choice };
-    if (choice === "allowance_debt") return { strategy: "allowance_debt" as const, expectedAllowanceBalance: balance.toFixed(2), debtConfirmed: true as const };
-    return {
-      strategy: "allowance_then_external" as const,
-      remainderMethod: choice === "allowance_first_qris" ? "qris" as const : "cash" as const,
-      expectedAllowanceAvailable: Math.max(0, balance).toFixed(2),
-    };
-  };
-
-  const choosePayment = useCallback((choice: PaymentChoice | null) => {
-    setPaymentMethod(choice);
+  const paymentReady = paymentMethod === "cash" || (paymentMethod === "qris" && qrisConfirmed);
+  const chooseCash = useCallback(() => {
+    setPaymentMethod("cash");
     setQrisConfirmed(false);
-    setDebtConfirmed(false);
   }, []);
-
-  const chooseCash = useCallback(() => choosePayment(
-    selectExternalPaymentMethod(paymentMethod, "cash", canUseAllowanceFirst),
-  ), [canUseAllowanceFirst, choosePayment, paymentMethod]);
-  const chooseQris = useCallback(() => choosePayment(
-    selectExternalPaymentMethod(paymentMethod, "qris", canUseAllowanceFirst),
-  ), [canUseAllowanceFirst, choosePayment, paymentMethod]);
-  const toggleAllowanceFirst = useCallback(() => choosePayment(
-    nextAllowanceFirstChoice(paymentMethod),
-  ), [choosePayment, paymentMethod]);
+  const chooseQris = useCallback(() => {
+    setPaymentMethod("qris");
+    setQrisConfirmed(false);
+  }, []);
 
   const submitSale = async () => {
     if (!credentialId || !paymentMethod || !paymentReady || cart.length === 0 || submitting)
@@ -623,11 +575,9 @@ export default function PosCashierPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           credentialId,
-          payment: buildPaymentIntent(paymentMethod),
+          payment: { strategy: "external_only", method: paymentMethod },
           idempotencyKey,
-          buyerType: buyerType || "guest",
-          staffEmail: buyerType === "staff" ? staffEmail : undefined,
-          staffName: buyerType === "staff" ? staffName : undefined,
+          buyerType: "guest",
           items: cart.map(({ itemCode, quantity }) => ({ itemCode, quantity })),
         }),
       });
@@ -645,17 +595,6 @@ export default function PosCashierPage() {
           color: queuedForSync ? "orange" : "green",
           autoClose: queuedForSync ? 5000 : 3000,
         });
-      } else if (data.code === "ALLOWANCE_CHANGED" || data.code === "ALLOWANCE_DEBT_CHANGED") {
-        setQrisConfirmed(false);
-        setDebtConfirmed(false);
-        try {
-          setAllowance(await fetchAllowance(staffEmail));
-          notify({ title: t.common.error, message: data.error, color: "orange", autoClose: 5000 });
-        } catch {
-          setAllowance(null);
-          setPaymentMethod(null);
-          notify({ title: t.common.error, message: t.dashboard.pos.unableCheckStaffBalance, color: "red", autoClose: 5000 });
-        }
       } else {
         notify({
           title: t.common.error,
@@ -806,11 +745,10 @@ export default function PosCashierPage() {
     }
   };
 
-  const startNewTransaction = useCallback(() => {
-    setStep("identify");
-    setBuyerType(null);
+  const openDebtLookup = () => {
     setStaffEmail("");
     setStaffName("");
+    setStaffError("");
     setStaffSuggestions([]);
     setStaffSuggestionsLoading(false);
     setStaffSuggestionsOpen(false);
@@ -821,14 +759,19 @@ export default function PosCashierPage() {
     setDebtPaymentAmount("");
     setDebtPaymentMethod(null);
     setDebtRefreshRequired(false);
+    setDebtLookupOpened(true);
+  };
+
+  const startNewTransaction = useCallback(() => {
+    setStep("shop");
     setCart([]);
     setItemLookup("");
     setSuggestions([]);
     setPaymentMethod(null);
     setQrisConfirmed(false);
-    setDebtConfirmed(false);
     setAdjustmentNumber(null);
     setIdempotencyKey(createIdempotencyKey());
+    requestAnimationFrame(() => itemInputRef.current?.focus());
   }, []);
 
   useEffect(() => {
@@ -837,20 +780,13 @@ export default function PosCashierPage() {
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      if (pickupOpened || staffDebtPrompt) return;
+      if (pickupOpened || debtLookupOpened) return;
       if (event.key === "F2" && step === "shop") {
         event.preventDefault();
         itemInputRef.current?.focus();
       } else if (event.key === "F4" && step === "shop" && cart.length > 0) {
         event.preventDefault();
         setStep("pay");
-      } else if (
-        event.altKey &&
-        event.key.toLowerCase() === "g" &&
-        step === "identify"
-      ) {
-        event.preventDefault();
-        startGuestCheckout();
       } else if (event.altKey && event.key.toLowerCase() === "n") {
         event.preventDefault();
         startNewTransaction();
@@ -860,12 +796,6 @@ export default function PosCashierPage() {
       } else if (event.key === "F9" && step === "pay") {
         event.preventDefault();
         chooseQris();
-      } else if (event.key === "F10" && step === "pay" && allowanceFirstControlEnabled) {
-        event.preventDefault();
-        toggleAllowanceFirst();
-      } else if (event.altKey && event.key.toLowerCase() === "d" && step === "pay" && canPayWithAllowance) {
-        event.preventDefault();
-        choosePayment("allowance_debt");
       } else if (
         event.ctrlKey &&
         event.key === "Enter" &&
@@ -883,18 +813,12 @@ export default function PosCashierPage() {
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
   }, [
-    allowanceFirstControlEnabled,
-    canPayWithAllowance,
     chooseCash,
-    choosePayment,
     chooseQris,
     cart.length,
-    paymentMethod,
+    debtLookupOpened,
     paymentReady,
     pickupOpened,
-    staffDebtPrompt,
-    startGuestCheckout,
-    toggleAllowanceFirst,
     startNewTransaction,
     step,
   ]);
@@ -954,6 +878,9 @@ export default function PosCashierPage() {
             {language === "id" ? "Baru" : "New"}
           </Badge>
           <KioskSchemeToggle />
+          <Button variant="light" leftSection={<IconWallet size={17} />} onClick={openDebtLookup}>
+            {language === "id" ? "Lunasi utang staf" : "Settle staff debt"}
+          </Button>
           <Button
             variant="light"
             leftSection={<IconPackageExport size={17} />}
@@ -962,7 +889,7 @@ export default function PosCashierPage() {
             Preorder pickup
           </Button>
 
-          {step !== "identify" && (
+          {(step !== "shop" || cart.length > 0) && (
             <Button
               variant="subtle"
               leftSection={<IconArrowLeft size={16} />}
@@ -1006,25 +933,25 @@ export default function PosCashierPage() {
                   : t.dashboard.pos.previousDebtPaymentAvailable}
             >
               {staffDebtPrompt.blocked
-                ? t.dashboard.pos.debtOverdueCashierAlert.replace("{amount}", formatMoney(staffDebtPrompt.outstanding))
+                ? t.dashboard.pos.debtOverdueCashierAlert.replace("{amount}", formatMoney(staffDebtPrompt.outstanding, 2))
                 : staffDebtPrompt.periodType === "current"
-                  ? t.dashboard.pos.currentDebtPaymentAvailableCashierAlert.replace("{amount}", formatMoney(staffDebtPrompt.outstanding))
+                  ? t.dashboard.pos.currentDebtPaymentAvailableCashierAlert.replace("{amount}", formatMoney(staffDebtPrompt.outstanding, 2))
                   : t.dashboard.pos.debtPaymentAvailableCashierAlert
-                      .replace("{amount}", formatMoney(staffDebtPrompt.outstanding))
+                      .replace("{amount}", formatMoney(staffDebtPrompt.outstanding, 2))
                       .replace("{payday}", staffDebtPrompt.payday ? new Date(staffDebtPrompt.payday).toLocaleDateString() : t.dashboard.pos.notConfigured)}
             </Alert>
             <SimpleGrid cols={{ base: 1, xs: 3 }} spacing="sm">
               <Box className="cashier-debt-modal__stat">
                 <Text size="xs" className="cashier-debt-modal__muted">{t.dashboard.pos.originalDebt}</Text>
-                <Text fw={700} c="var(--kiosk-text)">{formatMoney(staffDebtPrompt.debt)}</Text>
+                <Text fw={700} c="var(--kiosk-text)">{formatMoney(staffDebtPrompt.debt, 2)}</Text>
               </Box>
               <Box className="cashier-debt-modal__stat">
                 <Text size="xs" className="cashier-debt-modal__muted">{t.dashboard.pos.debtPaid}</Text>
-                <Text fw={700} c="var(--kiosk-text)">{formatMoney(staffDebtPrompt.paid)}</Text>
+                <Text fw={700} c="var(--kiosk-text)">{formatMoney(staffDebtPrompt.paid, 2)}</Text>
               </Box>
               <Box className="cashier-debt-modal__stat">
                 <Text size="xs" className="cashier-debt-modal__muted">{t.dashboard.pos.debtOutstanding}</Text>
-                <Text fw={700} c={staffDebtPrompt.blocked ? "red.3" : "orange.3"}>{formatMoney(staffDebtPrompt.outstanding)}</Text>
+                <Text fw={700} c={staffDebtPrompt.blocked ? "red.3" : "orange.3"}>{formatMoney(staffDebtPrompt.outstanding, 2)}</Text>
               </Box>
             </SimpleGrid>
             {staffDebtPrompt.periodType === "previous" && <Text size="sm" c="var(--kiosk-text-3)">
@@ -1034,10 +961,10 @@ export default function PosCashierPage() {
               label={t.dashboard.pos.debtPaymentAmount}
               value={debtPaymentAmount}
               onChange={setDebtPaymentAmount}
-              min={1}
+              min={0.01}
               max={staffDebtPrompt.outstanding}
               thousandSeparator=","
-              decimalScale={0}
+              decimalScale={2}
               allowNegative={false}
               disabled={debtRefreshRequired}
               styles={inputStyles}
@@ -1057,7 +984,7 @@ export default function PosCashierPage() {
               required
             />
             <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-              <Button className="cashier-debt-modal__action" variant="default" disabled={confirmingDebtPayment} onClick={() => { setStaffDebtPrompt(null); setDebtPaymentAmount(""); setDebtPaymentMethod(null); setDebtRefreshRequired(false); setBuyerType(null); setAllowance(null); setStaffEmail(""); setStaffName(""); requestAnimationFrame(() => badgeInputRef.current?.focus()); }}>
+              <Button className="cashier-debt-modal__action" variant="default" disabled={confirmingDebtPayment} onClick={openDebtLookup}>
                 {t.dashboard.pos.selectAnotherUser}
               </Button>
               {!debtRefreshRequired && !staffDebtPrompt.blocked && allowance?.[staffDebtPrompt.periodType === "previous" ? "currentDebt" : "previousDebt"].hasOutstanding && (
@@ -1069,11 +996,6 @@ export default function PosCashierPage() {
                   setDebtPaymentAmount(nextDebt?.outstanding ?? "");
                 }}>
                   {staffDebtPrompt.periodType === "previous" ? t.dashboard.pos.payCurrentPeriodDebt : t.dashboard.pos.payPreviousPeriodDebt}
-                </Button>
-              )}
-              {!debtRefreshRequired && !staffDebtPrompt.blocked && (
-                <Button className="cashier-debt-modal__action cashier-debt-modal__action--secondary" variant="light" disabled={confirmingDebtPayment} onClick={() => { setStaffDebtPrompt(null); setDebtPaymentAmount(""); setStep("shop"); }}>
-                  {staffDebtPrompt.periodType === "current" ? t.dashboard.pos.continueWithoutDebtPayment : t.dashboard.pos.payLaterBeforePayday}
                 </Button>
               )}
               {debtRefreshRequired ? (
@@ -1217,20 +1139,20 @@ export default function PosCashierPage() {
         </Stack>
       </Modal>
 
-      {step === "identify" && (
-        <Stack
-          maw={560}
-          mx="auto"
-          p="xl"
-          style={{ ...glassStyle, width: "100%" }}
-          gap="lg"
-        >
+      <Modal
+        opened={debtLookupOpened && !staffDebtPrompt}
+        onClose={() => { if (!staffLookupLoading) setDebtLookupOpened(false); }}
+        title={language === "id" ? "Lunasi utang staf" : "Settle staff debt"}
+        centered
+      >
+        <Stack gap="lg">
           <Text ta="center" c="var(--kiosk-text-3)" size="lg">
-            {t.dashboard.pos.identifyBuyer}
+            {language === "id" ? "Cari email staf atau pindai kartu staf." : "Find staff by email or scan their badge."}
           </Text>
           <Box pos="relative">
             <TextInput
-              ref={badgeInputRef}
+              data-autofocus
+              readOnly={staffLookupLoading}
               label={t.dashboard.pos.staffEmail}
               placeholder="staff@company.com"
               value={staffEmail}
@@ -1247,6 +1169,7 @@ export default function PosCashierPage() {
               }}
               onBlur={() => setStaffSuggestionsOpen(false)}
               onKeyDown={(event) => {
+                if (staffLookupLoading) return;
                 if (event.key === "ArrowDown" && staffSuggestions.length > 0) {
                   event.preventDefault();
                   setStaffSuggestionNavigated(true);
@@ -1300,18 +1223,15 @@ export default function PosCashierPage() {
             />
             {staffError && <Text size="sm" c="red" mt={4}>{staffError}</Text>}
             {staffSuggestionsOpen && staffSuggestions.length > 0 && (
-              <Card
+                <Card
                 id="pos-staff-suggestions"
                 role="listbox"
                 withBorder
                 p={4}
                 shadow="lg"
-                pos="absolute"
-                top="100%"
-                left={0}
-                right={0}
                 mt={4}
-                style={{ ...glassStyle, zIndex: 20, borderRadius: rem(12) }}
+                mah={220}
+                style={{ ...glassStyle, overflowY: "auto", borderRadius: rem(12) }}
               >
                 <Stack gap={2}>
                   {staffSuggestions.map((staff, index) => (
@@ -1340,7 +1260,7 @@ export default function PosCashierPage() {
                       }}
                       onMouseDown={(event) => {
                         event.preventDefault();
-                        void identifyStaff(staff.email, staff.name);
+                        if (!staffLookupLoading) void identifyStaff(staff.email, staff.name);
                       }}
                     >
                       <Text size="sm" fw={600} c="var(--kiosk-text)">
@@ -1357,24 +1277,17 @@ export default function PosCashierPage() {
               </Card>
             )}
           </Box>
-          <Group grow>
-            <Button
-              leftSection={<IconUser size={16} />}
-              onClick={() => void identifyStaff(staffEmail)}
-              disabled={!staffEmail.includes("@")}
-            >
-              {t.dashboard.pos.staffIdentified}
-            </Button>
-            <Button
-              variant="outline"
-              leftSection={<IconUserOff size={16} />}
-              onClick={startGuestCheckout}
-            >
-              {t.dashboard.pos.guestCheckout} (Alt+G)
-            </Button>
-          </Group>
+          <Button
+            leftSection={<IconUser size={16} />}
+            loading={staffLookupLoading}
+            disabled={!staffEmail.trim()}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => void scanStaff(staffEmail)}
+          >
+            {language === "id" ? "Periksa utang" : "Check debt"}
+          </Button>
         </Stack>
-      )}
+      </Modal>
 
       {step === "shop" && (
         <Group align="flex-start" grow style={{ flex: 1 }}>
@@ -1523,12 +1436,7 @@ export default function PosCashierPage() {
                 <Text fw={600} c="var(--kiosk-text)" size="lg" className="pos-cashier-heading">
                   {t.dashboard.pos.cart}
                 </Text>
-                {buyerType === "staff" && (
-                  <Badge color="blue">{staffName || staffEmail}</Badge>
-                )}
-                {buyerType === "guest" && (
-                  <Badge color="gray">{t.dashboard.pos.guestCheckout}</Badge>
-                )}
+                 <Badge color="gray">{t.dashboard.pos.guestCheckout}</Badge>
               </Group>
               <Stack gap="xs">
                 {cart.map((line) => (
@@ -1617,56 +1525,6 @@ export default function PosCashierPage() {
               </Button>
             </Card>
 
-            {buyerType === "staff" && allowance && (
-              <Card p="lg" style={glassStyle}>
-                <Text fw={600} mb={8} c="var(--kiosk-text)" className="pos-cashier-heading">
-                  {t.dashboard.pos.allowanceBalance}
-                </Text>
-                <Stack gap={6}>
-                  <Group justify="space-between">
-                    <Text size="sm" c="var(--kiosk-text-4)">
-                      {t.dashboard.pos.allowanceThisMonth}
-                    </Text>
-                    <Text c="var(--kiosk-text)">{formatMoney(allowance.total)}</Text>
-                  </Group>
-                  <Group justify="space-between">
-                    <Text size="sm" c="var(--kiosk-text-4)">
-                      {t.dashboard.pos.allowanceUsed}
-                    </Text>
-                    <Text c="var(--kiosk-text)">{formatMoney(allowance.used)}</Text>
-                  </Group>
-                  <Group justify="space-between">
-                    <Text size="sm" c="var(--kiosk-text-4)">
-                      {t.dashboard.pos.allowanceRemaining}
-                    </Text>
-                    <Text fw={700} c="var(--kiosk-text)">{formatMoney(displayedRemainingAllowance)}</Text>
-                  </Group>
-                  <Group justify="space-between">
-                    <Text size="sm" c="var(--kiosk-text-4)">
-                      {t.dashboard.pos.activeAllowanceDebt}
-                    </Text>
-                    <Text fw={700} c={activeAllowanceDebt > 0 ? "orange" : "var(--kiosk-text)"}>
-                      {formatMoney(activeAllowanceDebt)}
-                    </Text>
-                  </Group>
-                </Stack>
-                {allowance.previousDebt.hasOutstanding && (
-                  <Alert color={allowance.previousDebt.blocked ? "red" : "orange"} mt="md">
-                    {t.dashboard.pos.previousNegativeBalance}: {formatMoney(allowance.previousDebt.outstanding)}. {allowance.previousDebt.blocked
-                      ? t.dashboard.pos.debtPaymentRequiredShort
-                      : t.dashboard.pos.debtDueByStaffPayday.replace("{payday}", allowance.previousDebt.payday ? new Date(allowance.previousDebt.payday).toLocaleDateString() : t.dashboard.pos.notConfigured)}
-                  </Alert>
-                )}
-                <Text size="xs" c="var(--kiosk-text-4)" mt="sm">
-                  {t.dashboard.pos.allowancePeriod}:{" "}
-                  {allowance.period.startsAt.slice(0, 10)} –{" "}
-                  {allowance.period.endsAt.slice(0, 10)}
-                  {allowance.period.isCustom
-                    ? ` (${t.dashboard.pos.customPeriod})`
-                    : ""}
-                </Text>
-              </Card>
-            )}
           </Stack>
         </Group>
       )}
@@ -1692,34 +1550,11 @@ export default function PosCashierPage() {
             </Text>
           </Card>
           <SimpleGrid cols={1} spacing="md">
-            {buyerType === "staff" && (
-              <>
-                <Button
-                  size="lg"
-                  leftSection={<IconWallet size={18} />}
-                  variant={paymentMethod?.startsWith("allowance_first") ? "filled" : "outline"}
-                  disabled={!allowanceFirstControlEnabled}
-                  onClick={toggleAllowanceFirst}
-                >
-                  Allowance first (F10): {formatMoney(allowanceApplied)} allowance{splitRemainder > 0 ? ` + ${formatMoney(splitRemainder)} Cash/QRIS` : ""}
-                </Button>
-                <Button
-                  size="lg"
-                  color="orange"
-                  leftSection={<IconWallet size={18} />}
-                  variant={paymentMethod === "allowance_debt" ? "filled" : "outline"}
-                  disabled={!canPayWithAllowance}
-                  onClick={() => choosePayment("allowance_debt")}
-                >
-                  Record full amount as allowance debt (Alt+D)
-                </Button>
-              </>
-            )}
             <Button
               ref={cashButtonRef}
               size="lg"
               leftSection={<IconCash size={18} />}
-              variant={paymentMethod === "cash" || paymentMethod === "allowance_first_cash" ? "filled" : "outline"}
+              variant={paymentMethod === "cash" ? "filled" : "outline"}
               onClick={chooseCash}
             >
               {t.dashboard.pos.payWithCash} (F8)
@@ -1727,48 +1562,13 @@ export default function PosCashierPage() {
             <Button
               size="lg"
               leftSection={<IconQrcode size={18} />}
-              variant={paymentMethod === "qris" || paymentMethod === "allowance_first_qris" ? "filled" : "outline"}
+              variant={paymentMethod === "qris" ? "filled" : "outline"}
               onClick={chooseQris}
             >
               {t.dashboard.pos.payWithQris} (F9)
             </Button>
           </SimpleGrid>
-          {paymentBreakdown && (
-            <Alert color={selectedIsDebt ? "orange" : "blue"} title="Final payment allocation">
-              <Stack gap={4}>
-                {paymentBreakdown.allowanceAmount > 0 && (
-                  <Text size="sm">Allowance: {formatMoney(paymentBreakdown.allowanceAmount)}</Text>
-                )}
-                {paymentBreakdown.externalAmount > 0 && paymentBreakdown.externalMethod && (
-                  <Text size="sm">
-                    {paymentBreakdown.externalMethod === "qris" ? "QRIS" : "Cash"}: {formatMoney(paymentBreakdown.externalAmount)}
-                  </Text>
-                )}
-                {buyerType === "staff" && allowance && (
-                  <Text size="sm" fw={600}>
-                    Allowance balance after charge: {formatMoney(paymentBreakdown.allowanceBalanceAfter)}
-                  </Text>
-                )}
-                {paymentBreakdown.immediatelySettledDebt > 0 && paymentBreakdown.externalMethod && (
-                  <Text size="xs" c="dimmed">
-                    Debt {formatMoney(paymentBreakdown.immediatelySettledDebt)} will be recorded as paid via {paymentBreakdown.externalMethod === "qris" ? "QRIS" : "Cash"}.
-                  </Text>
-                )}
-                {paymentBreakdown.allowanceAmount === 0 && buyerType === "staff" && (
-                  <Text size="xs" c="dimmed">Allowance will not be used for this sale.</Text>
-                )}
-              </Stack>
-            </Alert>
-          )}
-          {selectedUsesQris && <Checkbox checked={qrisConfirmed} onChange={(event) => setQrisConfirmed(event.currentTarget.checked)} label="QRIS payment received" styles={{ label: { color: "var(--kiosk-text)" } }} />}
-          {selectedIsDebt && allowance && (
-            <Alert color="orange" title="Explicit allowance debt confirmation">
-              <Stack gap="xs">
-                <Text size="sm">Current balance: {formatMoney(allowance.remaining)}. Balance after this sale: {formatMoney(allowance.remaining - total)}.</Text>
-                <Checkbox checked={debtConfirmed} onChange={(event) => setDebtConfirmed(event.currentTarget.checked)} label="I confirm this purchase should create or increase allowance debt" />
-              </Stack>
-            </Alert>
-          )}
+          {paymentMethod === "qris" && <Checkbox checked={qrisConfirmed} onChange={(event) => setQrisConfirmed(event.currentTarget.checked)} label="QRIS payment received" styles={{ label: { color: "var(--kiosk-text)" } }} />}
           <Group grow>
             <Button variant="subtle" onClick={() => setStep("shop")}>
               {t.common.back}

@@ -66,13 +66,8 @@ interface Allowance {
   used: number;
   remaining: number;
   period: { startsAt: string; endsAt: string; isCustom: boolean };
-  previousDebt: {
-    hasOutstanding: boolean;
-    blocked: boolean;
-    overdue: boolean;
-    outstanding: number;
-    payday: string;
-  };
+  currentDebt: { outstanding: number };
+  previousDebt: { outstanding: number };
 }
 
 type PaymentMethod = "allowance" | "cash" | "qris";
@@ -123,11 +118,12 @@ interface Transaction {
   items: ReservationItem[];
 }
 
-function formatMoney(value: number) {
+function formatMoney(value: number, maximumFractionDigits = 0) {
   return new Intl.NumberFormat("id-ID", {
     style: "currency",
     currency: "IDR",
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 0,
+    maximumFractionDigits,
   }).format(value);
 }
 
@@ -157,7 +153,7 @@ function statusMeta(status: Reservation["status"]) {
 export default function StorePage() {
   const router = useRouter();
   const { data: session } = useSession();
-  const { t } = useLanguage();
+  const { language } = useLanguage();
   const [cartOpened, cartHandlers] = useDisclosure(false);
   const isMobile = useMediaQuery("(max-width: 48em)");
   const [store, setStore] = useState<StoreInfo | null>(null);
@@ -267,13 +263,19 @@ export default function StorePage() {
   );
   const cartCount = cartLines.reduce((sum, line) => sum + line.quantity, 0);
   const cartTotal = cartLines.reduce((sum, line) => sum + line.quantity * line.unitPrice, 0);
-  const allowanceAvailable = !!allowance && !allowance.previousDebt.blocked && allowance.remaining > 0 && cartTotal > 0;
+  const outstandingDebt = (allowance?.currentDebt?.outstanding ?? 0) + (allowance?.previousDebt?.outstanding ?? 0);
+  const debtBlocksPreorder = outstandingDebt > 0;
+  const allowanceAvailable = !!allowance && !debtBlocksPreorder && allowance.remaining > 0 && cartTotal > 0;
   const allowanceCoversCart = allowanceAvailable && allowance.remaining >= cartTotal;
   const amountOverAllowance = Math.max(0, cartTotal - (allowance?.remaining ?? 0));
-  const debtAvailable = !!allowance && !allowance.previousDebt.blocked && cartTotal > 0 && !allowanceCoversCart;
-  const blockedDebtMessage = allowance?.previousDebt.blocked
-    ? t.dashboard.pos.debtBlockedAlert.replace("{amount}", formatMoney(allowance.previousDebt.outstanding))
-    : "";
+  const debtAvailable = !!allowance && !debtBlocksPreorder && cartTotal > 0 && !allowanceCoversCart;
+  const debtNotice = debtBlocksPreorder && (
+    <Alert color="red" icon={<IconAlertCircle size={18} />} title={language === "id" ? "Lunasi utang sebelum preorder" : "Pay your debt before preordering"}>
+      {language === "id"
+        ? `Lunasi sisa utang tunjangan sebesar ${formatMoney(outstandingDebt, 2)} di kasir POS sebelum membuat preorder baru.`
+        : `Pay your outstanding allowance debt of ${formatMoney(outstandingDebt, 2)} at the POS cashier before placing a new preorder.`}
+    </Alert>
+  );
   const activeOrders = reservations.filter((order) => order.status === "active");
   const visibleOrders = reservations.filter((order) => orderFilter === "all" || order.status === orderFilter);
 
@@ -303,7 +305,7 @@ export default function StorePage() {
   };
 
   const reserve = async () => {
-    if (!store || !cartLines.length || !validPaymentMethod || allowance?.previousDebt.blocked || (validPaymentMethod === "allowance_debt" && !debtConfirmed) || submitting) return;
+    if (!store || !cartLines.length || !validPaymentMethod || debtBlocksPreorder || (validPaymentMethod === "allowance_debt" && !debtConfirmed) || submitting) return;
     setSubmitting(true);
     setMessage(null);
     try {
@@ -323,7 +325,7 @@ export default function StorePage() {
       });
       const data = await response.json();
       if (!response.ok) {
-        if (["RESERVATION_PAYMENT_CHANGED", "ALLOWANCE_CHANGED", "ALLOWANCE_DEBT_CHANGED", "ALLOWANCE_UNAVAILABLE"].includes(data.code)) {
+        if (["RESERVATION_PAYMENT_CHANGED", "ALLOWANCE_CHANGED", "ALLOWANCE_DEBT_CHANGED", "ALLOWANCE_UNAVAILABLE", "PREORDER_DEBT_OUTSTANDING"].includes(data.code)) {
           setDebtConfirmed(false);
           await loadProducts();
         }
@@ -432,9 +434,7 @@ export default function StorePage() {
               </Group>
             </Paper>
 
-            {allowance?.previousDebt.hasOutstanding && <Alert color={allowance.previousDebt.blocked ? "red" : "orange"} icon={<IconAlertCircle size={18} />} title="Previous-period balance due">
-              {formatMoney(allowance.previousDebt.outstanding)} · Due {new Date(allowance.previousDebt.payday).toLocaleDateString()}. {allowance.previousDebt.blocked ? blockedDebtMessage : "Please settle this balance at POS by payday."}
-            </Alert>}
+            {debtNotice}
 
             <Group justify="space-between" wrap="nowrap" gap="xs">
               <Text size="xs" c="dimmed" style={{ minWidth: 0 }}>Balances are checked again at pickup.</Text>
@@ -605,15 +605,7 @@ export default function StorePage() {
           </ScrollArea.Autosize>
           <Divider />
           <Group justify="space-between"><Text fw={600}>Total</Text><Text fw={800} size="xl">{formatMoney(cartTotal)}</Text></Group>
-          {allowance?.previousDebt.hasOutstanding && (
-            <Alert color={allowance.previousDebt.blocked ? "red" : "orange"} icon={<IconAlertCircle size={18} />}>
-              {allowance.previousDebt.blocked
-                ? blockedDebtMessage
-                : t.dashboard.pos.debtDueByPaydayAlert
-                    .replace("{amount}", formatMoney(allowance.previousDebt.outstanding))
-                    .replace("{payday}", new Date(allowance.previousDebt.payday).toLocaleDateString())}
-            </Alert>
-          )}
+          {debtNotice}
           <Paper withBorder p="md" radius="md">
             <Group justify="space-between" align="flex-start">
               <Group gap="sm">
@@ -659,7 +651,7 @@ export default function StorePage() {
               </Alert>
             )}
           </Stack>
-          <Button size="lg" fullWidth loading={submitting} disabled={cartLines.length === 0 || !validPaymentMethod || allowance?.previousDebt.blocked || (validPaymentMethod === "allowance_debt" && !debtConfirmed)} onClick={() => void reserve()}>Confirm preorder</Button>
+          <Button size="lg" fullWidth loading={submitting} disabled={cartLines.length === 0 || !validPaymentMethod || debtBlocksPreorder || (validPaymentMethod === "allowance_debt" && !debtConfirmed)} onClick={() => void reserve()}>Confirm preorder</Button>
           <Text size="xs" c="dimmed" ta="center">Confirming locks stock only. It does not reserve or consume allowance until pickup.</Text>
         </Stack>
       </Drawer>

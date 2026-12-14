@@ -3,7 +3,7 @@ import { getServerSession } from "@/lib/session";
 import { prisma } from "@/lib/prisma";
 import { Prisma } from "@prisma/client";
 import { reservationRequestSchema, makeReservationReference } from "@/lib/pos";
-import { allocateSalePayment, lockPosSynchronization, saleTotal, canonicalizeRequestedItems, canonicalSaleItems, expireReservations, getDefaultPosStore, getOutstandingPreviousAllowanceDebt, getPosContext, resolveLocalPosProducts, withSerializableRetry } from "@/lib/pos-server";
+import { allocateSalePayment, lockPosSynchronization, saleTotal, canonicalizeRequestedItems, canonicalSaleItems, expireReservations, getDefaultPosStore, getPosContext, resolveLocalPosProducts, withSerializableRetry } from "@/lib/pos-server";
 import crypto from "node:crypto";
 import { approvedReservationDebt, ReservationPaymentError } from "@/lib/pos-reservation-payment";
 import { PaymentAllocationError } from "@/lib/pos-payments";
@@ -91,10 +91,6 @@ export async function POST(req: NextRequest) {
     if (existing.requestFingerprint !== fingerprint) return NextResponse.json({ error: "Idempotency key was already used for a different reservation" }, { status: 409 });
     return NextResponse.json(existing);
   }
-  const previousDebt = await getOutstandingPreviousAllowanceDebt(credentialId, session.user.email);
-  if (previousDebt.blocked) {
-    return NextResponse.json({ error: "Previous-period negative balance must be paid before another transaction can be completed.", previousDebt }, { status: 409 });
-  }
   const preferredPaymentMethod = payment.strategy === "allowance_debt"
     ? "allowance"
     : payment.strategy === "external_only"
@@ -111,6 +107,7 @@ export async function POST(req: NextRequest) {
         staffEmail: session.user.email,
         total: saleTotal(items),
         payment,
+        requireSettledDebt: true,
       });
       const approvedResultingDebt = approvedReservationDebt(payment, paymentAllocation);
       for (const item of items) {
@@ -136,8 +133,8 @@ export async function POST(req: NextRequest) {
     if (error instanceof PaymentAllocationError) {
       return NextResponse.json({ code: error.code, error: "The current allowance cannot fulfill this payment choice. Review payment and confirm checkout again.", ...error.details }, { status: 409 });
     }
-    if (error instanceof Error && error.message === "PREVIOUS_ALLOWANCE_DEBT_BLOCKED") {
-      return NextResponse.json({ error: "Previous-period negative balance must be paid before another transaction can be completed." }, { status: 409 });
+    if (error instanceof Error && error.message === "PREORDER_DEBT_OUTSTANDING") {
+      return NextResponse.json({ code: error.message, error: "Pay your outstanding allowance debt at the POS cashier before placing a preorder." }, { status: 409 });
     }
     throw error;
   }

@@ -1,8 +1,52 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Prisma } from "@prisma/client";
-import { startOfDate } from "./pos";
-import { buildPreviousAllowanceDebt, canonicalizeRequestedItems, getStaffPaydayForPeriod, hasOutstandingPosSaleForProduct, reconcileSaleImmediateDebtSettlement, saleTotal } from "./pos-server";
+import { getRecurringAllowancePeriod, startOfDate } from "./pos";
+import { allocateSalePayment, buildPreviousAllowanceDebt, canonicalizeRequestedItems, getStaffPaydayForPeriod, hasOutstandingPosSaleForProduct, reconcileSaleImmediateDebtSettlement, saleTotal } from "./pos-server";
+
+test("debt uses currency precision and preserves a real fractional balance", () => {
+  const period = getRecurringAllowancePeriod(22, new Date(2026, 8, 24));
+  const remaining = 22 * 10000.07 - 230001.54;
+  assert.equal(buildPreviousAllowanceDebt(remaining, 10000, period, null).hasOutstanding, false);
+  assert.equal(buildPreviousAllowanceDebt(remaining, 9999.99, period, null).outstanding, 0.01);
+});
+
+test("new preorders require settled current and previous debt, even before payday and when paying cash", async () => {
+  const now = new Date(2026, 8, 24, 12);
+  const currentStart = getRecurringAllowancePeriod(22, now).startsAt.getTime();
+  for (const debtPeriod of ["current", "previous"] as const) {
+    let settled = false;
+    const tx = {
+      $executeRaw: async () => 0,
+      user: { findFirst: async () => null },
+      userEmailHistory: { findFirst: async () => null },
+      posSettings: { findUnique: async () => ({ allowanceCutoffDay: 22, staffPaydayDay: 28 }) },
+      posAllowancePeriodOverride: { findFirst: async () => null },
+      posStaffDayOff: { findMany: async () => [] },
+      posStaffAllowanceAdjustment: { findFirst: async () => null },
+      posSale: {
+        aggregate: async ({ where }: { where: { OR: [{ allowancePeriodStartsAt: Date }] } }) => {
+          const period = where.OR[0].allowancePeriodStartsAt.getTime() === currentStart ? "current" : "previous";
+          return { _sum: { allowanceUsed: period === debtPeriod ? 500 : 0 } };
+        },
+      },
+      posStaffAllowanceDebtSettlement: { aggregate: async () => ({ _sum: { amount: settled ? 500 : 0 } }) },
+    };
+    const input = {
+      credentialId: "store-1",
+      buyerType: "staff",
+      staffEmail: "staff@example.test",
+      total: 100,
+      payment: { strategy: "external_only", method: "cash" } as const,
+      requireSettledDebt: true,
+      now,
+    };
+    await assert.rejects(allocateSalePayment(tx as never, input), { message: "PREORDER_DEBT_OUTSTANDING" });
+    assert.equal((await allocateSalePayment(tx as never, { ...input, requireSettledDebt: false })).paymentMethod, "cash");
+    settled = true;
+    assert.equal((await allocateSalePayment(tx as never, input)).paymentMethod, "cash");
+  }
+});
 
 test("canonicalizeRequestedItems merges duplicate item codes into a single line", () => {
   const result = canonicalizeRequestedItems([

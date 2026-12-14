@@ -1,11 +1,10 @@
-import { hasActiveAccess, resolveStaff } from "@/lib/staff-identity";
 import crypto from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "@/lib/session";
 import { Prisma } from "@prisma/client";
 
 import { hasPermission } from "@/lib/access-control";
-import { calculateTotals, saleRequestSchema } from "@/lib/pos";
+import { calculateTotals, saleRequestSchema, walkInBuyerTypeSchema } from "@/lib/pos";
 import { PaymentAllocationError, serializePayments } from "@/lib/pos-payments";
 import {
   allocateSalePayment,
@@ -14,13 +13,13 @@ import {
   expireReservations,
   getPosContext,
   lockPosSynchronization,
-  reconcileSaleImmediateDebtSettlement,
   resolveLocalPosProducts,
   saleTotal,
   withSerializableRetry,
 } from "@/lib/pos-server";
 import { sendPosSaleReceipt } from "@/lib/pos-sale-receipt";
 import { prisma } from "@/lib/prisma";
+import { resolveStaff } from "@/lib/staff-identity";
 
 const saleInclude = {
   items: true,
@@ -77,6 +76,16 @@ export async function POST(req: NextRequest) {
   if (!context) return NextResponse.json({ error: "Credential not found" }, { status: 404 });
   if (!context.settings) return NextResponse.json({ error: "POS is not configured" }, { status: 409 });
 
+  const existing = await prisma.posSale.findUnique({
+    where: { userId_idempotencyKey: { userId: session.user.id, idempotencyKey } },
+    include: saleInclude,
+  });
+  const walkInBuyer = walkInBuyerTypeSchema.safeParse(buyerType);
+  // Staff requests may replay a completed sale from before the preorder-only rule.
+  if (!existing && !walkInBuyer.success) {
+    return NextResponse.json({ error: walkInBuyer.error.issues[0].message }, { status: 400 });
+  }
+
   await expireReservations(credentialId);
   const products = await resolveLocalPosProducts(
     credentialId,
@@ -88,42 +97,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Some items are not available in the POS catalog" }, { status: 409 });
   }
   const items = canonicalSaleItems(requestedItems, products);
-  let canonicalStaffName = staffName;
-  // Who the staff member is comes from the server: the person id when the email is known, the email alone for a guest.
-  let saleStaffEmail = normalizedStaffEmail;
-  let saleStaffPersonId: string | null = null;
-  if (buyerType === "staff" && normalizedStaffEmail) {
-    // The cashier picked this person from the staff list, so the email is looked up as it is
-    // now, or as it was before Central changed it.
-    const picked = await resolveStaff(normalizedStaffEmail);
-    const registeredStaff = picked.personId
-      ? await prisma.user.findFirst({
-          where: { centralPersonId: picked.personId, organizationId: context.credential.organizationId },
-          select: { name: true, email: true, centralPersonId: true, permissions: true, centralStatus: true },
-        })
-      : null;
-    if (!registeredStaff) {
-      return NextResponse.json({ error: "Staff email is not registered in this organization" }, { status: 409 });
-    }
-    if (!hasActiveAccess(registeredStaff)) {
-      return NextResponse.json({ error: "Akses staf ini sudah tidak aktif." }, { status: 409 });
-    }
-    canonicalStaffName = registeredStaff.name || staffName;
-    saleStaffEmail = registeredStaff.email.toLowerCase();
-    saleStaffPersonId = registeredStaff.centralPersonId;
-  }
+  const staffIdentity = buyerType === "staff" && normalizedStaffEmail
+    ? await resolveStaff(normalizedStaffEmail)
+    : null;
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify({
     credentialId,
     payment,
     items,
     buyerType,
-    staff: saleStaffPersonId ?? saleStaffEmail,
+    staff: staffIdentity?.personId ?? staffIdentity?.email ?? normalizedStaffEmail,
   })).digest("hex");
 
-  const existing = await prisma.posSale.findUnique({
-    where: { userId_idempotencyKey: { userId: session.user.id, idempotencyKey } },
-    include: saleInclude,
-  });
   if (existing) {
     if (existing.requestFingerprint !== fingerprint) {
       return NextResponse.json({ error: "Idempotency key was already used for a different sale" }, { status: 409 });
@@ -148,7 +132,6 @@ export async function POST(req: NextRequest) {
       const allocation = await allocateSalePayment(tx, {
         credentialId,
         buyerType,
-        staffEmail: saleStaffEmail,
         total: saleTotal(items),
         payment,
       });
@@ -163,9 +146,8 @@ export async function POST(req: NextRequest) {
           paymentMethod: allocation.paymentMethod,
           paymentStrategy: allocation.strategy,
           buyerType,
-          staffEmail: saleStaffEmail,
-          staffPersonId: saleStaffPersonId,
-          staffName: canonicalStaffName,
+          staffEmail: normalizedStaffEmail,
+          staffName,
           allowanceUsed: allocation.allowanceUsed,
           allowancePeriodStartsAt: allocation.period?.startsAt,
           allowancePeriodEndsAt: allocation.period?.endsAt,
@@ -176,17 +158,6 @@ export async function POST(req: NextRequest) {
         },
         include: saleInclude,
       });
-      if (allocation.period && saleStaffEmail) {
-        await reconcileSaleImmediateDebtSettlement(tx, {
-          saleId: sale.id,
-          credentialId,
-          staffEmail: saleStaffEmail,
-          period: allocation.period,
-          createdById: session.user.id,
-          settlement: allocation.immediateDebtSettlement,
-          createdAt: sale.createdAt,
-        });
-      }
       for (const item of items) {
         const product = await tx.posProduct.findUnique({ where: { credentialId_itemCode: { credentialId, itemCode: item.itemCode } } });
         if (!product?.isActive) throw new Error("INSUFFICIENT_STOCK");
@@ -230,9 +201,6 @@ export async function POST(req: NextRequest) {
     }));
   } catch (error) {
     if (error instanceof PaymentAllocationError) return allocationErrorResponse(error);
-    if (error instanceof Error && error.message === "PREVIOUS_ALLOWANCE_DEBT_BLOCKED") {
-      return NextResponse.json({ error: "Previous-period negative balance must be paid before another transaction can be completed." }, { status: 409 });
-    }
     throw error;
   }
 

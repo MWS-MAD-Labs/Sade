@@ -94,6 +94,10 @@ export const saleRequestSchema = z
     path: ["payment"],
   });
 
+export const walkInBuyerTypeSchema = z.literal("guest", {
+  message: "Staff purchases must be preordered through the Store.",
+});
+
 export const reservationRequestSchema = z.object({
   credentialId: z.string().uuid().optional(),
   idempotencyKey: z.string().trim().min(8).max(128),

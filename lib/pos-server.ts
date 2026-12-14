@@ -200,9 +200,9 @@ export function buildPreviousAllowanceDebt(
   payday: Date | null,
   now = new Date(),
 ) {
-  const debt = Math.max(0, -previousRemaining);
+  const debt = Math.max(0, Number((-previousRemaining).toFixed(2)));
   const paid = Math.max(0, paidSum);
-  const outstanding = Math.max(0, debt - paid);
+  const outstanding = Math.max(0, Number((debt - paid).toFixed(2)));
   const normalizedPayday = payday ? startOfDate(payday) : null;
   const overdue = outstanding > 0 && normalizedPayday !== null && startOfDate(now) > normalizedPayday;
   return {
@@ -365,6 +365,7 @@ export async function allocateSalePayment(
     total: Prisma.Decimal.Value;
     payment: PaymentIntent;
     now?: Date;
+    requireSettledDebt?: boolean;
   },
 ) {
   if (input.buyerType !== "staff") {
@@ -376,11 +377,12 @@ export async function allocateSalePayment(
   }
   const normalizedEmail = input.staffEmail?.toLowerCase().trim();
   if (!normalizedEmail) throw new PaymentAllocationError("ALLOWANCE_REQUIRES_STAFF");
+  const now = input.now ?? new Date();
   const settings = await tx.posSettings.findUnique({ where: { credentialId: input.credentialId } });
   const resolved = await resolveStaffAllowancePeriod(
     input.credentialId,
     settings?.allowanceCutoffDay ?? 22,
-    input.now ?? new Date(),
+    now,
     undefined,
     tx,
   );
@@ -388,10 +390,15 @@ export async function allocateSalePayment(
   const previousDebt = await getOutstandingPreviousAllowanceDebt(
     input.credentialId,
     normalizedEmail,
-    input.now ?? new Date(),
+    now,
     resolved.period,
     tx,
   );
+  if (input.requireSettledDebt) {
+    if (previousDebt.hasOutstanding) throw new Error("PREORDER_DEBT_OUTSTANDING");
+    const currentDebt = await getOutstandingAllowanceDebtForPeriod(input.credentialId, normalizedEmail, resolved.period, now, null, tx);
+    if (currentDebt.hasOutstanding) throw new Error("PREORDER_DEBT_OUTSTANDING");
+  }
   if (previousDebt.blocked) throw new Error("PREVIOUS_ALLOWANCE_DEBT_BLOCKED");
   if (input.payment.strategy === "external_only") {
     return {
@@ -400,7 +407,7 @@ export async function allocateSalePayment(
       previousDebt,
     };
   }
-  const allowance = await getStaffAllowance(input.credentialId, normalizedEmail, input.now ?? new Date(), resolved.period, tx);
+  const allowance = await getStaffAllowance(input.credentialId, normalizedEmail, now, resolved.period, tx);
   return {
     ...allocatePayment({
       buyerType: input.buyerType,

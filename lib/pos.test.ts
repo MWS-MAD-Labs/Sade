@@ -14,6 +14,7 @@ import {
   reservationStatusAt,
   toggleHolidayDate,
   saleRequestSchema,
+  walkInBuyerTypeSchema,
   reservationRequestSchema,
   selectAllowanceDebtPeriod,
 } from "./pos";
@@ -38,6 +39,20 @@ test("normalizes legacy sale payment payloads during the compatibility window", 
     items: [{ itemCode: "A", quantity: 1 }],
   });
   assert.deepEqual(parsed.payment, { strategy: "external_only", method: "cash" });
+});
+
+test("rejects staff walk-in sales even when paying entirely in cash", () => {
+  const sale = saleRequestSchema.parse({
+    credentialId: "00000000-0000-4000-8000-000000000001",
+    payment: { strategy: "external_only", method: "cash" },
+    idempotencyKey: "staff-walk-in",
+    buyerType: "staff",
+    staffEmail: "staff@example.test",
+    items: [{ itemCode: "A", quantity: 1 }],
+  });
+  const parsed = walkInBuyerTypeSchema.safeParse(sale.buyerType);
+  assert.equal(parsed.success, false);
+  if (!parsed.success) assert.match(parsed.error.issues[0].message, /preorder/i);
 });
 
 test("rejects legacy allowance preorder preferences with checkout guidance", () => {
