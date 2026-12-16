@@ -14,7 +14,7 @@ const plusJakartaSans = Plus_Jakarta_Sans({
 const nunitoSans = Nunito_Sans({
   subsets: ["latin"],
   variable: "--font-nunito-sans",
-  weight: ["400", "500", "600", "700", "800"],
+  weight: "variable",
 });
 
 const lora = Lora({
