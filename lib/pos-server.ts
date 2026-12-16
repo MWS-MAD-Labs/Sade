@@ -2,7 +2,7 @@ import { resolveStaff, staffData, staffWhere } from "@/lib/staff-identity";
 import { prisma } from "@/lib/prisma";
 import { Prisma } from "@prisma/client";
 import type { PosAccurateCredentials, PosProduct } from "@/lib/accurate/pos";
-import { calculateStaffAllowanceBreakdown, getRecurringAllowancePeriod, startOfDate, type AllowancePeriod } from "@/lib/pos";
+import { calculateStaffAllowanceBreakdown, getEffectiveAllowancePeriod, jakartaDateKey, parseDateOnly, startOfDate, type AllowancePeriod } from "@/lib/pos";
 import { allocatePayment, PaymentAllocationError, type PaymentIntent } from "@/lib/pos-payments";
 
 export type PosDatabaseClient = typeof prisma | Prisma.TransactionClient;
@@ -86,6 +86,13 @@ export async function getDefaultPosStore(userId: string) {
   });
 }
 
+export function getAllowancePeriodOverrides(credentialId: string, db: PosDatabaseClient = prisma) {
+  return db.posAllowancePeriodOverride.findMany({
+    where: { credentialId },
+    select: { startsAt: true, endsAt: true },
+  });
+}
+
 export async function resolveStaffAllowancePeriod(
   credentialId: string,
   cutoffDay: number,
@@ -100,14 +107,9 @@ export async function resolveStaffAllowancePeriod(
     };
   }
 
-  const today = startOfDate(now);
-  const override = await db.posAllowancePeriodOverride.findFirst({
-    where: { credentialId, startsAt: { lte: today }, endsAt: { gte: today } },
-    orderBy: { startsAt: "desc" },
-  });
-  return override
-    ? { period: { startsAt: startOfDate(override.startsAt), endsAt: startOfDate(override.endsAt) }, isCustom: true }
-    : { period: getRecurringAllowancePeriod(cutoffDay, now), isCustom: false };
+  const today = parseDateOnly(jakartaDateKey(now));
+  const overrides = await getAllowancePeriodOverrides(credentialId, db);
+  return getEffectiveAllowancePeriod(cutoffDay, today, overrides);
 }
 
 export async function getStaffAllowance(

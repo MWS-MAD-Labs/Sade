@@ -1,6 +1,6 @@
 import { Prisma } from "@prisma/client";
 import { sadeLogoImg, sadeWordmark, sendEmail } from "@/lib/email";
-import { startOfDate, toDateOnlyValue } from "@/lib/pos";
+import { jakartaDateKey, parseDateOnly, toDateOnlyValue } from "@/lib/pos";
 import {
   getOutstandingCurrentAllowanceDebt,
   getStaffAllowance,
@@ -425,7 +425,7 @@ async function getNotificationRecipients(
 }
 
 export async function sendPosAllowanceCutoffNotifications(now = new Date()) {
-  const today = startOfDate(now);
+  const today = parseDateOnly(jakartaDateKey(now));
   const settings = await prisma.posSettings.findMany({
     where: { isActive: true, credential: { disconnectedAt: null } },
     select: {
@@ -451,7 +451,7 @@ export async function sendPosAllowanceCutoffNotifications(now = new Date()) {
       const { period } = await resolveStaffAllowancePeriod(
         setting.credentialId,
         setting.allowanceCutoffDay,
-        today,
+        now,
       );
       const daysUntilCutoff =
         calendarDayNumber(period.endsAt) - calendarDayNumber(today);
@@ -469,13 +469,13 @@ export async function sendPosAllowanceCutoffNotifications(now = new Date()) {
             getStaffAllowance(
               setting.credentialId,
               recipient.email,
-              today,
+              now,
               period,
             ),
             getOutstandingCurrentAllowanceDebt(
               setting.credentialId,
               recipient.email,
-              today,
+              now,
               period,
             ),
           ]);

@@ -10,6 +10,10 @@ import {
   calculateRemainingAllowance,
   countWorkingDaysInMonth,
   getRecurringAllowancePeriod,
+  getEffectiveAllowancePeriod,
+  listStartedAllowancePeriods,
+  parseDateOnly,
+  toDateOnlyValue,
   isReservationActive,
   reservationStatusAt,
   toggleHolidayDate,
@@ -17,6 +21,38 @@ import {
   reservationRequestSchema,
   selectAllowanceDebtPeriod,
 } from "./pos";
+
+test("an early cutoff replaces the regular period and starts the next period the following day", () => {
+  const override = { startsAt: parseDateOnly("2026-11-23"), endsAt: parseDateOnly("2026-12-15") };
+  const cases = [
+    ["2026-11-22", "2026-10-23", "2026-11-22", false],
+    ["2026-11-23", "2026-11-23", "2026-12-15", true],
+    ["2026-12-15", "2026-11-23", "2026-12-15", true],
+    ["2026-12-16", "2026-12-16", "2027-01-22", false],
+    ["2026-12-23", "2026-12-16", "2027-01-22", false],
+    ["2027-01-22", "2026-12-16", "2027-01-22", false],
+    ["2027-01-23", "2027-01-23", "2027-02-22", false],
+  ] as const;
+  for (const [date, startsAt, endsAt, custom] of cases) {
+    const result = getEffectiveAllowancePeriod(22, parseDateOnly(date), [override]);
+    assert.deepEqual([toDateOnlyValue(result.period.startsAt), toDateOnlyValue(result.period.endsAt), result.isCustom], [startsAt, endsAt, custom], date);
+  }
+  const today = parseDateOnly("2026-12-16");
+  const ranges = (year: number) => listStartedAllowancePeriods(22, today, year, [override])
+    .map(({ period }) => `${toDateOnlyValue(period.startsAt)}:${toDateOnlyValue(period.endsAt)}`);
+  assert.deepEqual(ranges(2027), ["2026-12-16:2027-01-22"]);
+  assert.deepEqual(ranges(2026).slice(0, 2), ["2026-11-23:2026-12-15", "2026-10-23:2026-11-22"]);
+});
+
+test("regular allowance dates fit between extended and upcoming overrides", () => {
+  const overrides = [
+    { startsAt: parseDateOnly("2026-11-23"), endsAt: parseDateOnly("2026-12-24") },
+    { startsAt: parseDateOnly("2027-01-15"), endsAt: parseDateOnly("2027-01-18") },
+  ];
+  const result = getEffectiveAllowancePeriod(22, parseDateOnly("2027-01-01"), overrides);
+  assert.equal(toDateOnlyValue(result.period.startsAt), "2026-12-25");
+  assert.equal(toDateOnlyValue(result.period.endsAt), "2027-01-14");
+});
 
 test("selects payable allowance debt periods and honors an outstanding preferred period", () => {
   const outstanding = { hasOutstanding: true };

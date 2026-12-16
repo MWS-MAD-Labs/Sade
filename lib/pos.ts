@@ -205,6 +205,55 @@ export function getRecurringAllowancePeriod(cutoffDay: number, now = new Date())
   return { startsAt, endsAt };
 }
 
+function shiftAllowanceDate(date: Date, days: number) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+}
+
+export function getEffectiveAllowancePeriod(cutoffDay: number, date: Date, overrides: readonly AllowancePeriod[]) {
+  const today = startOfDate(date);
+  let previous: AllowancePeriod | undefined;
+  let next: AllowancePeriod | undefined;
+  for (const override of overrides) {
+    if (override.startsAt <= today && today <= override.endsAt) {
+      return { period: override, isCustom: true };
+    }
+    if (override.endsAt < today && (!previous || override.endsAt > previous.endsAt)) previous = override;
+    if (override.startsAt > today && (!next || override.startsAt < next.startsAt)) next = override;
+  }
+
+  // A special period starting on the regular cycle's first day can move its cutoff earlier.
+  const replacesCutoff = (cycle: AllowancePeriod) => overrides.some((override) =>
+    override.startsAt.getTime() === cycle.startsAt.getTime() && override.endsAt < cycle.endsAt,
+  );
+  const period = getRecurringAllowancePeriod(cutoffDay, today);
+  let endingCycle = period;
+  while (replacesCutoff(endingCycle)) {
+    endingCycle = getRecurringAllowancePeriod(cutoffDay, shiftAllowanceDate(endingCycle.endsAt, 1));
+  }
+  const previousCycle = getRecurringAllowancePeriod(cutoffDay, shiftAllowanceDate(period.startsAt, -1));
+  const startsAt = previous && (previous.endsAt >= period.startsAt || replacesCutoff(previousCycle))
+    ? shiftAllowanceDate(previous.endsAt, 1)
+    : period.startsAt;
+  const endsAt = next && next.startsAt <= endingCycle.endsAt
+    ? shiftAllowanceDate(next.startsAt, -1)
+    : endingCycle.endsAt;
+  return { period: { startsAt, endsAt }, isCustom: false };
+}
+
+export function listStartedAllowancePeriods(cutoffDay: number, today: Date, year: number, overrides: readonly AllowancePeriod[]) {
+  const yearEnd = new Date(year, 11, 31);
+  const periods = [];
+  let cursor = today < yearEnd ? today : yearEnd;
+  while (true) {
+    const entry = getEffectiveAllowancePeriod(cutoffDay, cursor, overrides);
+    const endingYear = entry.period.endsAt.getFullYear();
+    if (endingYear < year) break;
+    if (endingYear === year) periods.push(entry);
+    cursor = shiftAllowanceDate(entry.period.startsAt, -1);
+  }
+  return periods;
+}
+
 export function countWorkingDaysInPeriod(
   startsAt: Date,
   endsAt: Date,

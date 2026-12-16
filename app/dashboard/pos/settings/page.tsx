@@ -16,7 +16,7 @@ import {
 import { DatePicker } from "@mantine/dates";
 import { useEffect, useState } from "react";
 import { useLanguage } from "@/lib/language";
-import { getRecurringAllowancePeriod, toDateOnlyValue, toggleHolidayDate } from "@/lib/pos";
+import { getEffectiveAllowancePeriod, parseDateOnly, toDateOnlyValue, toggleHolidayDate } from "@/lib/pos";
 import { fetchList } from "@/lib/fetch-list";
 
 interface Credential {
@@ -115,18 +115,18 @@ export default function PosSettingsPage() {
     setHolidayDates((current) => toggleHolidayDate(current, toDateOnlyValue(date)));
   };
 
+  const previewOverrides = allowancePeriodOverrides
+    .filter(({ startsAt, endsAt }) => startsAt && endsAt && startsAt <= endsAt)
+    .map(({ startsAt, endsAt }) => ({ startsAt: parseDateOnly(startsAt), endsAt: parseDateOnly(endsAt) }));
   const getPeriodStyle = (date: Date) => {
-    const dateValue = toDateOnlyValue(date);
-    const customPeriod = allowancePeriodOverrides.find((period) => (
-      period.startsAt && period.endsAt && period.startsAt <= dateValue && dateValue <= period.endsAt
-    ));
-    if (customPeriod) {
+    const cutoffDay = typeof allowanceCutoffDay === "number" ? allowanceCutoffDay : 22;
+    const { period, isCustom } = getEffectiveAllowancePeriod(cutoffDay, date, previewOverrides);
+    if (isCustom) {
       return {
         backgroundColor: "var(--mantine-color-violet-light)",
         color: "var(--mantine-color-violet-light-color)",
       };
     }
-    const period = getRecurringAllowancePeriod(typeof allowanceCutoffDay === "number" ? allowanceCutoffDay : 22, date);
     const cycleIndex = period.endsAt.getFullYear() * 12 + period.endsAt.getMonth();
     return cycleIndex % 2 === 0
       ? { backgroundColor: "var(--mantine-color-blue-light)", color: "var(--mantine-color-blue-light-color)" }

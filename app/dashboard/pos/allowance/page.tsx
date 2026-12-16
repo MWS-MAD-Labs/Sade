@@ -89,15 +89,19 @@ function formatMoney(value: number) {
 }
 
 function dateOnly(value: string | Date) {
-  const date = typeof value === "string" ? new Date(value) : value;
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
+  if (typeof value === "string") return value.slice(0, 10);
+  const year = value.getFullYear();
+  const month = String(value.getMonth() + 1).padStart(2, "0");
+  const day = String(value.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 }
 
 function formatDate(value: string) {
   return new Intl.DateTimeFormat("id-ID", { dateStyle: "medium" }).format(new Date(value));
+}
+
+function formatCalendarDate(value: string) {
+  return formatDate(`${dateOnly(value)}T00:00:00`);
 }
 
 function periodValue(period: Pick<Period, "startsAt" | "endsAt">) {
@@ -449,7 +453,7 @@ export default function StaffAllowancePage() {
 
       <Modal opened={!!detail} onClose={() => setDetail(null)} title={detail?.staffName || detail?.staffEmail} size="xl">
         {detail && <Stack>
-          <Text c="dimmed">{detail.staffEmail} · {formatDate(detail.period.startsAt)} – {formatDate(detail.period.endsAt)}</Text>
+          <Text c="dimmed">{detail.staffEmail} · {formatCalendarDate(detail.period.startsAt)} – {formatCalendarDate(detail.period.endsAt)}</Text>
           <Card withBorder>
             <Group justify="space-between" align="start">
               <div>
@@ -483,7 +487,7 @@ export default function StaffAllowancePage() {
                 ? t.dashboard.pos.debtBlockedAlert.replace("{amount}", formatMoney(detail.previousDebt.outstanding))
                 : t.dashboard.pos.debtDueByPaydayAlert
                     .replace("{amount}", formatMoney(detail.previousDebt.outstanding))
-                    .replace("{payday}", detail.previousDebt.payday ? formatDate(detail.previousDebt.payday) : t.dashboard.pos.notConfigured)}
+                    .replace("{payday}", detail.previousDebt.payday ? formatCalendarDate(detail.previousDebt.payday) : t.dashboard.pos.notConfigured)}
             </Alert>
           )}
           <SimpleGrid cols={{ base: 2, sm: 4 }}>
@@ -501,7 +505,7 @@ export default function StaffAllowancePage() {
           <Table withTableBorder><Table.Thead><Table.Tr><Table.Th>{t.dashboard.pos.date}</Table.Th><Table.Th>{t.dashboard.pos.reason}</Table.Th><Table.Th /></Table.Tr></Table.Thead><Table.Tbody>{detail.daysOff.map((entry) => <Table.Tr key={entry.id}><Table.Td>{formatDate(entry.date)}</Table.Td><Table.Td>{entry.reason || "–"}</Table.Td><Table.Td>{isAdmin && <Button color="red" size="xs" variant="subtle" leftSection={<IconTrash size={14} />} onClick={() => void removeDayOff(entry.date)} disabled={saving}>{t.dashboard.pos.remove}</Button>}</Table.Td></Table.Tr>)}</Table.Tbody></Table>
 
           <Title order={3}>{t.dashboard.pos.periodAdjustment}</Title>
-          <Alert color="blue">{t.dashboard.pos.adjustmentResetNotice.replace("{period}", `${formatDate(detail.period.startsAt)} – ${formatDate(detail.period.endsAt)}`)}</Alert>
+          <Alert color="blue">{t.dashboard.pos.adjustmentResetNotice.replace("{period}", `${formatCalendarDate(detail.period.startsAt)} – ${formatCalendarDate(detail.period.endsAt)}`)}</Alert>
           <NumberInput label={t.dashboard.pos.manualAdjustmentRp} value={adjustment} onChange={(value) => setAdjustment(typeof value === "number" ? value : "")} thousandSeparator="," disabled={!isAdmin} />
           <TextInput label={t.dashboard.pos.adjustmentNote} value={note} onChange={(event) => setNote(event.currentTarget.value)} disabled={!isAdmin} />
           {isAdmin && <Button onClick={() => void saveAdjustment()} loading={saving}>{t.common.save}</Button>}
@@ -513,7 +517,7 @@ export default function StaffAllowancePage() {
               <div><Text size="sm" c="dimmed">{t.dashboard.pos.debtPaid}</Text><Text fw={700}>{formatMoney(detail.previousDebt.paid)}</Text></div>
               <div><Text size="sm" c="dimmed">{t.dashboard.pos.debtOutstanding}</Text><Text fw={700} c={detail.previousDebt.blocked ? "red" : detail.previousDebt.hasOutstanding ? "orange" : "green"}>{formatMoney(detail.previousDebt.outstanding)}</Text></div>
             </SimpleGrid>
-            <Text size="xs" c="dimmed" mt="sm">{formatDate(detail.previousDebt.period.startsAt)} – {formatDate(detail.previousDebt.period.endsAt)}</Text>
+            <Text size="xs" c="dimmed" mt="sm">{formatCalendarDate(detail.previousDebt.period.startsAt)} – {formatCalendarDate(detail.previousDebt.period.endsAt)}</Text>
           </Card>
           {isAdmin && selectedPeriodOption?.isOngoing && detail.previousDebt.hasOutstanding && <Grid>
             <Grid.Col span={{ base: 12, md: 3 }}><NumberInput label={t.dashboard.pos.debtPaymentAmount} value={debtPayment} onChange={(value) => setDebtPayment(typeof value === "number" ? value : "")} min={1} max={detail.previousDebt.outstanding} thousandSeparator="," /></Grid.Col>
